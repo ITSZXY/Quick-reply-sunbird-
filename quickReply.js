@@ -1,5 +1,5 @@
 // @description Reply to (ctrl + up/down) and edit (ctrl + shift + up/down) messages via keybinds (port from Vencord QuickReply)
-// @version 1.5.0
+// @version 1.5.5
 // @author itszxy
 // @permissions gateway discord
 // @platform desktop
@@ -580,12 +580,17 @@ async function navigate(isUp, isReply) {
     return;
   }
   resetChannelState(channelId);
-  const meId = await ensureMe();
-  if (isReply) {
-    maybeRefreshBlocked();
-    await syncPendingReply(channelId);
-  }
-  const entry = await ensureChannelList(channelId);
+  if (isReply) maybeRefreshBlocked();
+  // Cold-path fetches are independent once the channel is resolved (current
+  // user, channel message list, pending-reply sync): run them concurrently
+  // so their host round-trips overlap instead of serializing. Each swallows
+  // its own errors internally, and all are still awaited before the
+  // navigable list is built and stepped.
+  const [meId, entry] = await Promise.all([
+    ensureMe(),
+    ensureChannelList(channelId),
+    isReply ? syncPendingReply(channelId) : Promise.resolve(),
+  ]);
   if (entry.loadFailed && !entry.asc.length) {
     // The cache could not be read: do not treat the channel as empty and
     // clear a pending reply we simply failed to see. Leave state untouched;
@@ -608,11 +613,15 @@ async function navigate(isUp, isReply) {
         `quickReply: target ${strId(step.target.id)} belongs to channel ${strId(step.target.channel_id)}, not open channel ${channelId}; clearing instead`,
       );
       enqueuePendingReply(channelId, null, meId);
+      fireJump(channelId, null, list); // cancels any in-flight scroll
       return { kind: "reply", target: null };
     }
     // Stepping past the end clears any pending reply.
     enqueuePendingReply(channelId, step.target, meId);
-    await jumpIfOffscreen(channelId, step.target, list);
+    // Fire-and-forget (token-cancelled by the next press): the smooth
+    // scroll can take ~300 ms of sleeps, and awaiting it here would make
+    // every queued press wait for the animation to finish first.
+    fireJump(channelId, step.target, list);
     return { kind: "reply", target: step.target };
   }
 
@@ -621,7 +630,7 @@ async function navigate(isUp, isReply) {
   const target = step.target;
   currentlyEditingId = target ? strId(target.id) : null;
   refreshMarker();
-  await jumpIfOffscreen(channelId, target, list);
+  fireJump(channelId, target, list); // detached, token-cancelled (see reply path)
   if (!target) return { kind: "edit", target: null };
   // Phoenix exposes no way to open the editor (see header), so copy instead —
   // unless the user picked highlight-only. Never copy empty text over the
@@ -749,12 +758,24 @@ const messageChannel = new Map();
 let paneChannelId = null;
 let paneRenderedAt = 0;
 async function resolveOpenChannelId(retry = false) {
+  // Pane-first: when rows rendered within the freshness window below, they
+  // already answer the question — skip the meta SQL query entirely (this
+  // runs on every press and every poll tick). Result is identical to
+  // querying meta first and discarding it when the pane is fresh.
+  if (paneChannelId && Date.now() - paneRenderedAt < 700) return paneChannelId;
   let channelId = await selectedChannelId().catch(() => null);
   if (!channelId && retry) {
     await phoenix.sleep(120);
     channelId = await selectedChannelId().catch(() => null);
   }
-  if (paneChannelId && Date.now() - paneRenderedAt < 2000) return paneChannelId;
+  // Fresh pane renders beat a lagging meta row — but only briefly: after a
+  // fast channel switch the old pane can still be rendering for a few
+  // hundred ms, and trusting it for 2 s let navigation (and especially the
+  // jump loop) act on the channel the user had just left. 700 ms covers
+  // the meta-lag case (new pane renders start replacing the old ones
+  // within a frame or two of the switch landing) while shrinking the
+  // stale-pane window; in a stable channel meta and pane agree anyway.
+  if (paneChannelId && Date.now() - paneRenderedAt < 700) return paneChannelId;
   return channelId;
 }
 // Last ids the marker was redrawn for, so a repaint only touches messages
@@ -789,9 +810,13 @@ function refreshMarker() {
   }
 }
 // Loaded-window bounds per channel from libdiscord's get_messages command
-// (the store window Phoenix's pane is showing), cached briefly. Returns null
-// when the command fails or returns an unexpected shape; callers then fall
-// back to the mounted-window gate alone.
+// (the store window Phoenix's pane is showing), cached briefly. Returns
+// { min, max, ids, at } or null when the command fails or returns an
+// unexpected shape. `ids` is the exact set of loaded message ids: the
+// min/max range alone is NOT a safe jump gate — the window can have holes,
+// and a ranged check against a stale (cached) window lets a step land on a
+// message libdiscord has not loaded, which panics off-thread (rt.rs).
+// Per-step jump checks therefore verify membership in a fresh `ids` set.
 const loadedBoundsCache = new Map();
 const loadedBoundsWarned = new Set();
 async function loadedBounds(channelId, force = false) {
@@ -805,14 +830,16 @@ async function loadedBounds(channelId, force = false) {
     if (!Array.isArray(arr) || !arr.length) throw new Error("unexpected get_messages shape");
     let min = null;
     let max = null;
+    const ids = new Set();
     for (const m of arr) {
       const mid = strId(m?.id ?? m?.message_id);
       if (!mid) continue;
+      ids.add(mid);
       if (min == null || compareIds(mid, min) < 0) min = mid;
       if (max == null || compareIds(mid, max) > 0) max = mid;
     }
     if (min == null) throw new Error("get_messages returned no message ids");
-    const bounds = { min, max, at: Date.now() };
+    const bounds = { min, max, ids, at: Date.now() };
     if (loadedBoundsCache.size >= 20 && !loadedBoundsCache.has(channelId)) {
       const oldest = loadedBoundsCache.keys().next().value;
       if (oldest !== undefined) loadedBoundsCache.delete(oldest);
@@ -835,7 +862,19 @@ async function loadedBounds(channelId, force = false) {
 // window, Phoenix would have to load the message over the network; through
 // Sunbird's command runner that panics in libdiscord (task/rt.rs: "there is
 // no reactor running") and crashes the app, so those targets are skipped.
+// Jump runs detached from navigation (fireJump): a newer press bumps
+// jumpSeq, and any older in-flight jump aborts at its next step instead of
+// fighting the newer one for the scroll position. Every step still passes
+// the loaded-set and channel-agreement gates below, token or not.
+let jumpSeq = 0;
+function fireJump(channelId, target, listAsc) {
+  void jumpIfOffscreen(channelId, target, listAsc).catch((err) =>
+    phoenix.log.error("quickReply jump:", err),
+  );
+}
+
 async function jumpIfOffscreen(channelId, target, listAsc) {
+  const mySeq = ++jumpSeq;
   if (!settings.jumpToTarget) return;
   if (!target || !listAsc?.length) return;
   if (target.channel_id && strId(target.channel_id) !== channelId) return;
@@ -880,9 +919,12 @@ async function jumpIfOffscreen(channelId, target, listAsc) {
   // Smooth scroll: jump_to_message has no animated/smooth argument (extra
   // fields are ignored by libdiscord), so for targets more than a couple of
   // rows beyond the rendered edge, step through the intermediate loaded
-  // messages at ~30fps and land on the target. Every intermediate lies
-  // between the rendered window and the target, i.e. inside the loaded
-  // window gate above, so no extra loading is triggered.
+  // messages at ~30fps and land on the target. The initial gates above only
+  // decide whether to attempt the jump; every individual step is re-gated
+  // below against a FRESH loaded-id set, because the rendered anchor and
+  // the cached bounds can both be stale by the time later steps run (the
+  // user scrolling meanwhile moves the window), and a single step to an
+  // unloaded message is enough to panic libdiscord off-thread.
   let path = [idx];
   if (max !== -Infinity) {
     const from = idx < min ? min : idx > max ? max : idx;
@@ -903,11 +945,42 @@ async function jumpIfOffscreen(channelId, target, listAsc) {
   }
   for (const at of path) {
     if (!markerPolling) return; // plugin unloaded mid-jump
+    if (mySeq !== jumpSeq) return; // superseded by a newer press
+    const stepId = strId(listAsc[at].id);
+    // Crash gate, per step: the step's exact id must be in a fresh loaded
+    // set. Without loaded-window info, only a message rendered within the
+    // last second (mounted right now, hence loaded right now) may be
+    // jumped to; anything else aborts the rest of the path.
+    const win = await loadedBounds(channelId, true);
+    if (win) {
+      if (!win.ids.has(stepId)) {
+        phoenix.log.debug(
+          `quickReply jump aborted: step ${stepId} is not in the loaded window`,
+        );
+        return;
+      }
+    } else {
+      const seenAt = renderedAt.get(stepId);
+      if (!seenAt || Date.now() - seenAt >= 1000) {
+        phoenix.log.debug(
+          `quickReply jump aborted: no loaded-window info for step ${stepId}`,
+        );
+        return;
+      }
+    }
     // The open channel may have moved on while this press was resolving.
-    // Resolve it the same way navigation does (fresh pane renders beat a
-    // lagging meta row) instead of trusting meta alone.
+    // Require BOTH channel sources to agree on this channel before every
+    // step: pane renders lag a switch one way and the meta row can lag it
+    // the other, so either source alone can still name the OLD channel for
+    // a moment after a fast switch — and jumping in a channel the user has
+    // just left makes libdiscord load around it off-thread and panic
+    // (rt.rs). Disagreement just skips this press's (cosmetic) scroll; the
+    // reply itself was already set by navigation. In a stable channel
+    // meta and pane always agree, so normal jumps are unaffected.
     const openChannelId = await resolveOpenChannelId().catch(() => channelId);
     if (openChannelId && openChannelId !== channelId) return;
+    const metaChannelId = await selectedChannelId().catch(() => null);
+    if (metaChannelId && metaChannelId !== channelId) return;
     try {
       await phoenix.discord.command("jump_to_message", {
         channel_id: channelId,
@@ -988,8 +1061,10 @@ phoenix.onUnload(() => {
   markerPolling = false;
 });
 void (async () => {
+  let firstDelay = 1500; // align the first poll with the deferred warm-up: no host work in the startup window
   while (markerPolling) {
-    await phoenix.sleep(800);
+    await phoenix.sleep(firstDelay);
+    firstDelay = 800;
     if (!markerPolling) return;
     try {
       const channelId = await resolveOpenChannelId();
@@ -1003,12 +1078,25 @@ void (async () => {
   }
 })();
 
-// Warm the caches at load so even the first press does no fetching: current
-// user, blocked/ignored set, and the open channel's message list.
-maybeRefreshBlocked();
-void ensureMe();
+// Warm the caches shortly after load so even the first press usually does
+// no fetching: current user, blocked/ignored set, and the open channel's
+// message list. Deferred off the startup path (1.5.3): at load the plugin
+// now does no SQL, HTTP, or command work — script evaluation only registers
+// hooks/accessory/shortcuts — so app/plugin startup is not competing with
+// a 200-message query + JSON parse, a relationships request, and a
+// pending-reply command. A press inside the deferral window simply loads on
+// demand (navigate already awaits all of these), and the background poll
+// above covers pending-reply sync from ~800 ms regardless.
 void (async () => {
   try {
+    await phoenix.sleep(1500);
+  } catch {
+    return;
+  }
+  if (!markerPolling) return; // unloaded while deferred
+  try {
+    maybeRefreshBlocked();
+    void ensureMe();
     const channelId = await selectedChannelId();
     if (!channelId) return;
     lastChannelId = channelId;
